@@ -1,0 +1,55 @@
+import { and, eq, isNull } from "drizzle-orm";
+import { revalidatePath } from "next/cache";
+import { db, hash } from "@/lib/db";
+import { approvals, approvers } from "@/lib/schema";
+
+export const dynamic = "force-dynamic";
+
+async function find(token: string) {
+  const [row] = await db().select().from(approvers)
+    .innerJoin(approvals, eq(approvals.id, approvers.approvalId))
+    .where(eq(approvers.tokenHash, hash(token)));
+  return row;
+}
+const open = (r: Awaited<ReturnType<typeof find>>) =>
+  r.om_approvals.status === "pending" && !r.om_approvers.decision &&
+  (!r.om_approvals.due || r.om_approvals.due > new Date());
+
+// Only a button press (POST) decides. Mail scanners that open links change nothing.
+async function decide(token: string, form: FormData) {
+  "use server";
+  const decision = form.get("decision");
+  const row = await find(token);
+  if (!row || !open(row) || (decision !== "approve" && decision !== "reject")) return;
+  await db().update(approvers)
+    .set({ decision, comment: String(form.get("comment") ?? "").slice(0, 1000), decidedAt: new Date() })
+    .where(and(eq(approvers.tokenHash, hash(token)), isNull(approvers.decision)));
+  revalidatePath(`/a/${token}`);
+}
+
+const button = (bg: string) => ({ background: bg, color: "#fff", border: 0, borderRadius: 8, padding: "12px 22px", marginRight: 10, fontSize: 15 });
+
+export default async function Page({ params }: { params: Promise<{ token: string }> }) {
+  const { token } = await params;
+  const row = await find(token);
+  if (!row) return <p>This link is not valid. Ask the workflow owner for a new email.</p>;
+  const { om_approvals: a, om_approvers: me } = row;
+  return (
+    <>
+      <h2>{a.title}</h2>
+      <p style={{ whiteSpace: "pre-wrap" }}>{a.message}</p>
+      {me.decision ? (
+        <p><b>Your answer ({me.decision}) is saved.</b></p>
+      ) : !open(row) ? (
+        <p><b>This request is closed or out of time.</b></p>
+      ) : (
+        <form action={decide.bind(null, token)}>
+          <textarea name="comment" placeholder="Comment (optional)" rows={3} style={{ width: "100%", boxSizing: "border-box", marginBottom: 12 }} />
+          <button name="decision" value="approve" style={button("#1a7f4b")}>Approve</button>
+          <button name="decision" value="reject" style={button("#b3382f")}>Reject</button>
+        </form>
+      )}
+      <p style={{ color: "#8a8f9c", fontSize: 12 }}>{me.email}</p>
+    </>
+  );
+}
